@@ -8,7 +8,12 @@ const LOG_CONFIG = {
   throttle: 50,
   stuckTicks: 4,
   idleTicks: 3,
-  summaryInterval: 500
+  summaryInterval: 500,
+  memoryExport: true,
+  memoryLevel: 1,
+  memoryLimit: 150,
+  memoryMessageLimit: 220,
+  memoryKeyLimit: 120
 };
 
 const LOG_LEVELS = {
@@ -435,6 +440,7 @@ function log(level, key, message, throttle) {
 
   global.logGate[key] = Game.time;
   console.log(`[${Game.time}] ${level.toUpperCase()} ${message}`);
+  exportLog(level, key, message);
 }
 
 function logEnabled() {
@@ -443,6 +449,45 @@ function logEnabled() {
 
 function logLevel() {
   return typeof global.logLevel === "number" ? global.logLevel : LOG_CONFIG.level;
+}
+
+function exportLog(level, key, message) {
+  if (!memoryLogEnabled() || LOG_LEVELS[level] > memoryLogLevel()) return;
+
+  if (!Array.isArray(Memory.logs)) Memory.logs = [];
+
+  Memory.logs.push({
+    t: Game.time,
+    l: level[0],
+    k: shorten(key, LOG_CONFIG.memoryKeyLimit),
+    m: shorten(message, LOG_CONFIG.memoryMessageLimit)
+  });
+
+  const limit = memoryLogLimit();
+  if (Memory.logs.length > limit) {
+    Memory.logs.splice(0, Memory.logs.length - limit);
+  }
+}
+
+function memoryLogEnabled() {
+  return global.logExportEnabled === undefined ? LOG_CONFIG.memoryExport : !!global.logExportEnabled;
+}
+
+function memoryLogLevel() {
+  return typeof global.logExportLevel === "number" ? global.logExportLevel : LOG_CONFIG.memoryLevel;
+}
+
+function memoryLogLimit() {
+  if (typeof global.logExportLimit === "number" && global.logExportLimit > 0) {
+    return Math.min(500, Math.floor(global.logExportLimit));
+  }
+
+  return LOG_CONFIG.memoryLimit;
+}
+
+function shorten(value, limit) {
+  const text = String(value);
+  return text.length > limit ? `${text.slice(0, limit - 3)}...` : text;
 }
 
 function logRoomSummary(ctx, counts) {
