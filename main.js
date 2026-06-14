@@ -2,6 +2,22 @@ const HARVESTER = "h";
 const BUILDER = "b";
 const UPGRADER = "u";
 
+const LOG_CONFIG = {
+  enabled: true,
+  level: 2,
+  throttle: 50,
+  stuckTicks: 4,
+  idleTicks: 3,
+  summaryInterval: 500
+};
+
+const LOG_LEVELS = {
+  error: 0,
+  warn: 1,
+  info: 2,
+  debug: 3
+};
+
 const MOVE_1 = { reusePath: 8, maxOps: 1200, range: 1 };
 const MOVE_3 = { reusePath: 8, maxOps: 1200, range: 3 };
 
@@ -15,6 +31,7 @@ for (let r = 1; r <= 6; r++) {
 }
 
 module.exports.loop = function () {
+  prepareLogging();
   cleanCreepMemory();
 
   const roomCounts = countCreepsByHome();
@@ -27,6 +44,7 @@ module.exports.loop = function () {
     if (!handledRooms[spawn.room.name]) {
       runTowers(ctx);
       planBase(spawn, ctx);
+      logRoomSummary(ctx, roomCounts[spawn.room.name] || emptyCounts());
       handledRooms[spawn.room.name] = true;
     }
 
@@ -37,20 +55,24 @@ module.exports.loop = function () {
     const creep = Game.creeps[name];
     if (creep.spawning) continue;
 
+    beginCreepTick(creep);
+
     const ctx = getRoomContext(creep.room);
     const role = roleOf(creep.name);
 
     if (role === BUILDER) runBuilder(creep, ctx);
     else if (role === UPGRADER) runUpgrader(creep, ctx);
     else runHarvester(creep, ctx);
+
+    finishCreepTick(creep);
   }
 };
 
 function runHarvester(creep, ctx) {
   if (creep.store.getFreeCapacity(RESOURCE_ENERGY) > 0) {
-    collectEnergy(creep, ctx);
+    if (!collectEnergy(creep, ctx)) noteIdle(creep, "unable to collect energy");
   } else if (!deliverEnergy(creep, ctx)) {
-    buildRepairOrUpgrade(creep, ctx);
+    if (!buildRepairOrUpgrade(creep, ctx)) noteIdle(creep, "no delivery, build, repair, or upgrade target");
   }
 }
 
@@ -68,24 +90,33 @@ function collectEnergy(creep, ctx) {
   const store = creep.pos.findClosestByRange(ctx.energyStores);
   if (store) {
     const result = creep.withdraw(store, RESOURCE_ENERGY);
-    if (result === ERR_NOT_IN_RANGE) creep.moveTo(store, MOVE_1);
+    noteAction(creep, "withdraw", store, result, [ERR_NOT_IN_RANGE, ERR_NOT_ENOUGH_RESOURCES]);
+    if (result === ERR_NOT_IN_RANGE) move(creep, store, MOVE_1, "withdraw");
     if (result === OK || result === ERR_NOT_IN_RANGE) return true;
   }
 
   const source = pickSource(creep, ctx);
-  if (!source) return false;
+  if (!source) {
+    noteIdle(creep, "no source available");
+    return false;
+  }
 
   const result = creep.harvest(source);
-  if (result === ERR_NOT_IN_RANGE) creep.moveTo(source, MOVE_1);
+  noteAction(creep, "harvest", source, result, [ERR_NOT_IN_RANGE, ERR_NOT_ENOUGH_RESOURCES]);
+  if (result === ERR_NOT_IN_RANGE) move(creep, source, MOVE_1, "harvest");
   return true;
 }
 
 function deliverEnergy(creep, ctx) {
   const target = creep.pos.findClosestByRange(ctx.energyTargets);
-  if (!target) return false;
+  if (!target) {
+    noteIdle(creep, "no energy delivery target");
+    return false;
+  }
 
   const result = creep.transfer(target, RESOURCE_ENERGY);
-  if (result === ERR_NOT_IN_RANGE) creep.moveTo(target, MOVE_1);
+  noteAction(creep, "transfer", target, result, [ERR_NOT_IN_RANGE, ERR_FULL]);
+  if (result === ERR_NOT_IN_RANGE) move(creep, target, MOVE_1, "transfer");
   return result === OK || result === ERR_NOT_IN_RANGE;
 }
 
@@ -93,14 +124,16 @@ function buildRepairOrUpgrade(creep, ctx) {
   const site = creep.pos.findClosestByRange(ctx.sites);
   if (site) {
     const result = creep.build(site);
-    if (result === ERR_NOT_IN_RANGE) creep.moveTo(site, MOVE_3);
+    noteAction(creep, "build", site, result, [ERR_NOT_IN_RANGE, ERR_NOT_ENOUGH_RESOURCES]);
+    if (result === ERR_NOT_IN_RANGE) move(creep, site, MOVE_3, "build");
     return true;
   }
 
   const repairTarget = creep.pos.findClosestByRange(ctx.repairTargets);
   if (repairTarget) {
     const result = creep.repair(repairTarget);
-    if (result === ERR_NOT_IN_RANGE) creep.moveTo(repairTarget, MOVE_3);
+    noteAction(creep, "repair", repairTarget, result, [ERR_NOT_IN_RANGE, ERR_NOT_ENOUGH_RESOURCES]);
+    if (result === ERR_NOT_IN_RANGE) move(creep, repairTarget, MOVE_3, "repair");
     return true;
   }
 
@@ -108,9 +141,13 @@ function buildRepairOrUpgrade(creep, ctx) {
 }
 
 function upgrade(creep, ctx) {
-  if (!ctx.controller || !ctx.controller.my) return false;
+  if (!ctx.controller || !ctx.controller.my) {
+    noteIdle(creep, "no owned controller available");
+    return false;
+  }
   const result = creep.upgradeController(ctx.controller);
-  if (result === ERR_NOT_IN_RANGE) creep.moveTo(ctx.controller, MOVE_3);
+  noteAction(creep, "upgrade", ctx.controller, result, [ERR_NOT_IN_RANGE, ERR_NOT_ENOUGH_RESOURCES]);
+  if (result === ERR_NOT_IN_RANGE) move(creep, ctx.controller, MOVE_3, "upgrade");
   return true;
 }
 
@@ -130,11 +167,19 @@ function spawnNext(spawn, ctx, counts) {
       : spawn.room.energyCapacityAvailable;
 
     const body = makeBody(role, budget);
-    if (bodyCost(body) > spawn.room.energyAvailable) return;
+    if (bodyCost(body) > spawn.room.energyAvailable) {
+      log("debug", `spawn:${spawn.name}:wait:${role}`, `${spawn.name} waiting for energy to spawn ${role}`, 25);
+      return;
+    }
 
     const name = `${role}${spawn.room.name}-${Game.time}-${spawn.name}`;
     const result = spawn.spawnCreep(body, name);
-    if (result === OK) counts[role]++;
+    if (result === OK) {
+      counts[role]++;
+      log("info", `spawn:${spawn.name}:${role}`, `${spawn.name} spawned ${name} body=${body.join(",")}`, 20);
+    } else if (result !== ERR_NOT_ENOUGH_ENERGY) {
+      log("warn", `spawn:${spawn.name}:fail:${role}:${result}`, `${spawn.name} failed to spawn ${role}: ${resultName(result)}`, 20);
+    }
     return;
   }
 }
@@ -228,6 +273,7 @@ function runTowers(ctx) {
   for (const tower of ctx.towers) {
     if (hostiles.length) {
       tower.attack(tower.pos.findClosestByRange(hostiles));
+      log("warn", `tower:${ctx.room.name}:attack`, `${tower.id} attacking hostile in ${ctx.room.name}`, 10);
     } else if (
       Game.time % 10 === 0 &&
       tower.store.getUsedCapacity(RESOURCE_ENERGY) > 500 &&
@@ -259,12 +305,20 @@ function ensureNearSpawn(spawn, ctx, type) {
 
   let need = allowed - existing;
   if (need <= 0) return;
+  const initialNeed = need;
 
   for (const [dx, dy] of BUILD_PATTERN) {
     if (need <= 0) return;
 
     const pos = new RoomPosition(spawn.pos.x + dx, spawn.pos.y + dy, spawn.room.name);
-    if (canBuild(pos, type) && pos.createConstructionSite(type) === OK) need--;
+    if (canBuild(pos, type) && pos.createConstructionSite(type) === OK) {
+      need--;
+      log("info", `plan:${spawn.room.name}:${type}`, `planned ${type} at ${posKey(pos)}`, 25);
+    }
+  }
+
+  if (need === initialNeed) {
+    log("warn", `plan:${spawn.room.name}:${type}:blocked`, `could not find build spots for ${type} near ${spawn.name}`, 100);
   }
 }
 
@@ -279,11 +333,17 @@ function layRoads(spawn, ctx, limit) {
       range: target.range
     });
 
+    if (!path.length) {
+      log("warn", `road:${spawn.room.name}:no-path:${posKey(target.pos)}`, `no road path from ${spawn.name} to ${posKey(target.pos)}`, 100);
+      continue;
+    }
+
     for (const step of path) {
       if (made >= limit) return;
       const pos = new RoomPosition(step.x, step.y, spawn.room.name);
       if (canBuild(pos, STRUCTURE_ROAD) && pos.createConstructionSite(STRUCTURE_ROAD) === OK) {
         made++;
+        log("debug", `road:${spawn.room.name}:site`, `planned road at ${posKey(pos)}`, 25);
       }
     }
   }
@@ -311,6 +371,9 @@ function ensureSourceContainers(ctx, limit) {
     if (pos && pos.createConstructionSite(STRUCTURE_CONTAINER) === OK) {
       existing++;
       made++;
+      log("info", `container:${ctx.room.name}:${source.id}`, `planned source container near ${targetLabel(source)}`, 100);
+    } else if (!pos) {
+      log("warn", `container:${ctx.room.name}:${source.id}:blocked`, `no container build spot near ${targetLabel(source)}`, 100);
     }
   }
 }
@@ -355,6 +418,217 @@ function needsEnergy(creep) {
   const used = creep.store.getUsedCapacity(RESOURCE_ENERGY);
   const cap = creep.store.getCapacity(RESOURCE_ENERGY);
   return used === 0 || used < cap * 0.8;
+}
+
+function prepareLogging() {
+  if (!global.logGate) global.logGate = {};
+  if (!global.creepTrace) global.creepTrace = {};
+  if (Game.time % 100 === 0) cleanRuntimeLogs();
+}
+
+function log(level, key, message, throttle) {
+  if (!logEnabled() || LOG_LEVELS[level] > logLevel()) return;
+
+  const wait = throttle === undefined ? LOG_CONFIG.throttle : throttle;
+  const last = global.logGate[key] || 0;
+  if (Game.time - last < wait) return;
+
+  global.logGate[key] = Game.time;
+  console.log(`[${Game.time}] ${level.toUpperCase()} ${message}`);
+}
+
+function logEnabled() {
+  return global.logEnabled === undefined ? LOG_CONFIG.enabled : !!global.logEnabled;
+}
+
+function logLevel() {
+  return typeof global.logLevel === "number" ? global.logLevel : LOG_CONFIG.level;
+}
+
+function logRoomSummary(ctx, counts) {
+  if (Game.time % LOG_CONFIG.summaryInterval !== 0) return;
+
+  log(
+    "info",
+    `room:${ctx.room.name}:summary`,
+    `${ctx.room.name} energy=${ctx.room.energyAvailable}/${ctx.room.energyCapacityAvailable} creeps h/b/u=${counts[HARVESTER]}/${counts[BUILDER]}/${counts[UPGRADER]} sites=${ctx.sites.length} repairs=${ctx.repairTargets.length}`,
+    LOG_CONFIG.summaryInterval - 1
+  );
+}
+
+function beginCreepTick(creep) {
+  const trace = traceFor(creep);
+  trace.acted = false;
+  trace.tickIdleReason = "no action selected";
+  trace.lastTick = Game.time;
+}
+
+function finishCreepTick(creep) {
+  const trace = traceFor(creep);
+  if (trace.acted) {
+    trace.idleTicks = 0;
+    return;
+  }
+
+  const currentPos = posKey(creep.pos);
+  if (trace.idlePos === currentPos && trace.idleReason === trace.tickIdleReason) {
+    trace.idleTicks = (trace.idleTicks || 0) + 1;
+  } else {
+    trace.idleTicks = 1;
+  }
+
+  trace.idlePos = currentPos;
+  trace.idleReason = trace.tickIdleReason;
+
+  if (trace.idleTicks >= LOG_CONFIG.idleTicks) {
+    log(
+      "warn",
+      `c:${creep.name}:idle:${trace.tickIdleReason}`,
+      `${creep.name} inactive ${trace.idleTicks} ticks at ${currentPos}: ${trace.tickIdleReason}`,
+      LOG_CONFIG.throttle
+    );
+  }
+}
+
+function noteAction(creep, action, target, result, expectedResults) {
+  const trace = traceFor(creep);
+  trace.acted = true;
+  trace.lastAction = action;
+  trace.lastResult = result;
+  trace.lastTarget = targetLabel(target);
+
+  const expected = expectedResults || [];
+  if (result !== OK && expected.indexOf(result) === -1) {
+    log(
+      "warn",
+      `c:${creep.name}:action:${action}:${result}`,
+      `${creep.name} ${action} returned ${resultName(result)} on ${trace.lastTarget}`,
+      LOG_CONFIG.throttle
+    );
+  }
+}
+
+function noteIdle(creep, reason) {
+  const trace = traceFor(creep);
+  trace.tickIdleReason = reason;
+}
+
+function move(creep, target, opts, reason) {
+  const result = creep.moveTo(target, opts);
+  const trace = traceFor(creep);
+  const currentPos = posKey(creep.pos);
+  const targetText = targetLabel(target);
+
+  trace.acted = true;
+  trace.lastAction = `move:${reason}`;
+  trace.lastResult = result;
+  trace.lastTarget = targetText;
+
+  if (result === OK || result === ERR_TIRED) {
+    if (
+      trace.movePos === currentPos &&
+      trace.moveReason === reason &&
+      trace.moveTarget === targetText
+    ) {
+      trace.stuckTicks = (trace.stuckTicks || 0) + 1;
+    } else {
+      trace.stuckTicks = 1;
+    }
+
+    trace.movePos = currentPos;
+    trace.moveReason = reason;
+    trace.moveTarget = targetText;
+
+    if (trace.stuckTicks >= LOG_CONFIG.stuckTicks) {
+      log(
+        "warn",
+        `c:${creep.name}:stuck:${reason}:${targetText}`,
+        `${creep.name} may be stuck ${trace.stuckTicks} ticks at ${currentPos} while moving to ${targetText} for ${reason}; move=${resultName(result)}`,
+        LOG_CONFIG.throttle
+      );
+    }
+  } else {
+    trace.stuckTicks = 0;
+    if (result === ERR_NO_PATH) {
+      log(
+        "warn",
+        `c:${creep.name}:path:${reason}:${targetText}`,
+        `${creep.name} cannot path from ${currentPos} to ${targetText} for ${reason}`,
+        LOG_CONFIG.throttle
+      );
+    } else if (result !== ERR_BUSY) {
+      log(
+        "warn",
+        `c:${creep.name}:move:${reason}:${result}`,
+        `${creep.name} move failed for ${reason}: ${resultName(result)} target=${targetText}`,
+        LOG_CONFIG.throttle
+      );
+    }
+  }
+
+  return result;
+}
+
+function traceFor(creep) {
+  if (!global.creepTrace) global.creepTrace = {};
+  if (!global.creepTrace[creep.name]) global.creepTrace[creep.name] = {};
+  return global.creepTrace[creep.name];
+}
+
+function cleanRuntimeLogs() {
+  if (global.creepTrace) {
+    for (const name in global.creepTrace) {
+      if (!Game.creeps[name]) delete global.creepTrace[name];
+    }
+  }
+
+  if (!global.logGate) return;
+  for (const key in global.logGate) {
+    if (key.indexOf("c:") !== 0) continue;
+    const creepName = key.slice(2).split(":")[0];
+    if (!Game.creeps[creepName]) delete global.logGate[key];
+  }
+}
+
+function targetLabel(target) {
+  if (!target) return "none";
+
+  const type = target.structureType ||
+    (target.energyCapacity !== undefined ? "source" : "") ||
+    (target.owner !== undefined || target.level !== undefined ? "controller" : "") ||
+    target.name ||
+    "target";
+  const id = target.id ? `#${target.id}` : "";
+  const pos = target.pos ? `@${posKey(target.pos)}` : "";
+
+  return `${type}${id}${pos}`;
+}
+
+function posKey(pos) {
+  return `${pos.roomName}:${pos.x},${pos.y}`;
+}
+
+function resultName(result) {
+  switch (result) {
+    case OK: return "OK";
+    case ERR_NOT_OWNER: return "ERR_NOT_OWNER";
+    case ERR_NO_PATH: return "ERR_NO_PATH";
+    case ERR_NAME_EXISTS: return "ERR_NAME_EXISTS";
+    case ERR_BUSY: return "ERR_BUSY";
+    case ERR_NOT_FOUND: return "ERR_NOT_FOUND";
+    case ERR_NOT_ENOUGH_ENERGY: return "ERR_NOT_ENOUGH_ENERGY";
+    case ERR_NOT_ENOUGH_RESOURCES: return "ERR_NOT_ENOUGH_RESOURCES";
+    case ERR_INVALID_TARGET: return "ERR_INVALID_TARGET";
+    case ERR_FULL: return "ERR_FULL";
+    case ERR_NOT_IN_RANGE: return "ERR_NOT_IN_RANGE";
+    case ERR_INVALID_ARGS: return "ERR_INVALID_ARGS";
+    case ERR_TIRED: return "ERR_TIRED";
+    case ERR_NO_BODYPART: return "ERR_NO_BODYPART";
+    case ERR_NOT_ENOUGH_EXTENSIONS: return "ERR_NOT_ENOUGH_EXTENSIONS";
+    case ERR_RCL_NOT_ENOUGH: return "ERR_RCL_NOT_ENOUGH";
+    case ERR_GCL_NOT_ENOUGH: return "ERR_GCL_NOT_ENOUGH";
+    default: return String(result);
+  }
 }
 
 function countCreepsByHome() {
